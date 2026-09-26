@@ -7,7 +7,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Decision tree node
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,12 +558,16 @@ impl DecisionTree {
 
         if self.is_classification {
             // Mode (most common class)
-            let mut counts: HashMap<i64, usize> = HashMap::new();
+            let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
             for &val in y {
                 *counts.entry(val.round() as i64).or_insert(0) += 1;
             }
             counts.into_iter()
-                .max_by_key(|(_, count)| *count)
+                // Resolve equal counts to the lowest label instead of relying
+                // on randomized HashMap iteration order.
+                .max_by(|(class_a, count_a), (class_b, count_b)| {
+                    count_a.cmp(count_b).then_with(|| class_b.cmp(class_a))
+                })
                 .map(|(class, _)| class as f64)
                 .unwrap_or(0.0)
         } else {
@@ -732,5 +736,15 @@ mod tests {
         
         // First feature should be more important (second is constant)
         assert!(importances[0] >= importances[1]);
+    }
+
+    #[test]
+    fn classifier_leaf_ties_choose_the_lowest_class_deterministically() {
+        let tree = DecisionTree::new_classifier();
+
+        for _ in 0..100 {
+            assert_eq!(tree.compute_leaf_value(&[3.0, 1.0]), 1.0);
+            assert_eq!(tree.compute_leaf_value(&[1.0, 3.0]), 1.0);
+        }
     }
 }

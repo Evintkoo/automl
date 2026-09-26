@@ -24,7 +24,7 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 /// Enum to hold trained model variants
@@ -1062,7 +1062,7 @@ impl TrainEngine {
         let val_ratio = self.config.validation_split;
 
         // Group indices by class label
-        let mut class_indices: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut class_indices: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
         for (i, &label) in y.iter().enumerate() {
             let key = label as i64;
             class_indices.entry(key).or_default().push(i);
