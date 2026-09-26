@@ -676,7 +676,12 @@ fn vote_classify(neighbors: &[(f64, f64)], _classes: &[i64], weights: WeightSche
         *votes.entry(label as i64).or_insert(0.0) += weight;
     }
     votes.into_iter()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))
+        // HashMap iteration order is randomized, so break tied votes by label.
+        .max_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| b.0.cmp(&a.0))
+        })
         .map(|(label, _)| label as f64)
         .unwrap_or(0.0)
 }
@@ -772,6 +777,14 @@ mod tests {
         
         let accuracy = correct as f64 / y.len() as f64;
         assert!(accuracy > 0.9, "Accuracy ({}) should be above 90%", accuracy);
+    }
+
+    #[test]
+    fn tied_uniform_votes_choose_lowest_label() {
+        let neighbors = [(1.0, 2.0), (1.0, 1.0)];
+        for _ in 0..32 {
+            assert_eq!(vote_classify(&neighbors, &[1, 2], WeightScheme::Uniform), 1.0);
+        }
     }
 
     #[test]

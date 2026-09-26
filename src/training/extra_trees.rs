@@ -198,7 +198,7 @@ impl ExtraTrees {
                 Self::mse_split(y, &left_idx, &right_idx)
             };
 
-            if score < best_score {
+            if score < best_score || (score == best_score && f < best_feature) {
                 best_score = score;
                 best_feature = f;
                 best_threshold = threshold;
@@ -250,7 +250,9 @@ impl ExtraTrees {
             }
             counts
                 .into_iter()
-                .max_by_key(|&(_, c)| c)
+                .max_by(|(class_a, count_a), (class_b, count_b)| {
+                    count_a.cmp(count_b).then_with(|| class_b.cmp(class_a))
+                })
                 .map(|(k, _)| f64::from_bits(k as u64))
                 .unwrap_or(0.0)
         } else {
@@ -358,7 +360,9 @@ impl ExtraTrees {
                         }
                     }
                     let best_idx = votes.iter().enumerate()
-                        .max_by_key(|(_, &c)| c)
+                        .max_by(|(idx_a, count_a), (idx_b, count_b)| {
+                            count_a.cmp(count_b).then_with(|| idx_b.cmp(idx_a))
+                        })
                         .map(|(idx, _)| idx)
                         .unwrap_or(0);
                     self.classes.get(best_idx).copied().unwrap_or(0.0)
@@ -458,6 +462,12 @@ impl ExtraTrees {
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn tied_class_counts_choose_lowest_label() {
+        let y = Array1::from_vec(vec![2.0, 1.0]);
+        assert_eq!(ExtraTrees::leaf_value(&y, &[0, 1], true), 1.0);
+    }
 
     #[test]
     fn test_extra_trees_classifier() {
