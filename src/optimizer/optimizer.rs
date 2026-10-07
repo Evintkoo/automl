@@ -5,6 +5,7 @@ use super::{
     config::{OptimizationConfig, OptimizeDirection},
     search_space::{SearchSpace, TrialParams},
     samplers::{Sampler, create_sampler},
+    pruners::{create_pruner, NoPruner, Pruner, PrunerConfig},
 };
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -24,6 +25,34 @@ pub struct TrialResult {
     pub pruned: bool,
     /// Additional metrics
     pub metrics: std::collections::HashMap<String, f64>,
+    /// Intermediate `(step, value)` reports made while the trial ran
+    /// (empty for objectives run through [`HyperOptX::optimize`]).
+    #[serde(default)]
+    pub intermediate_values: Vec<(usize, f64)>,
+}
+
+/// Handle passed to an objective run by [`HyperOptX::optimize_with_pruner`].
+///
+/// The objective calls [`TrialReporter::report`] after each step (for example
+/// each cross-validation fold) and should stop and return as soon as it
+/// returns `true`.
+pub struct TrialReporter<'a> {
+    trial_id: usize,
+    pruner: &'a mut dyn Pruner,
+    values: Vec<(usize, f64)>,
+    pruned: bool,
+}
+
+impl TrialReporter<'_> {
+    /// Report an intermediate value; returns `true` if the trial should be pruned.
+    pub fn report(&mut self, step: usize, value: f64) -> bool {
+        self.pruner.report(self.trial_id, step, value);
+        self.values.push((step, value));
+        if self.pruner.should_prune(self.trial_id, step, value, &Default::default()) {
+            self.pruned = true;
+        }
+        self.pruned
+    }
 }
 
 /// Study containing all trials
@@ -117,6 +146,32 @@ impl HyperOptX {
     where
         F: Fn(&TrialParams) -> Result<f64> + Sync,
     {
+        self.run(&mut NoPruner, move |p, _| objective(p))
+    }
+
+    /// Run optimization with an objective that reports intermediate values.
+    ///
+    /// The pruner comes from `pruner` when `config.pruning` is true, otherwise
+    /// no trial is pruned. Trials run sequentially. A trial the pruner stops is
+    /// recorded with `pruned = true` and its last reported value, and is not
+    /// fed back to the sampler.
+    pub fn optimize_with_pruner<F>(&mut self, pruner: PrunerConfig, objective: F) -> Result<&Study>
+    where
+        F: Fn(&TrialParams, &mut TrialReporter) -> Result<f64> + Sync,
+    {
+        let minimize = matches!(self.config.direction, OptimizeDirection::Minimize);
+        let mut pruner = if self.config.pruning {
+            create_pruner(pruner, minimize)
+        } else {
+            Box::new(NoPruner)
+        };
+        self.run(pruner.as_mut(), objective)
+    }
+
+    fn run<F>(&mut self, pruner: &mut dyn Pruner, objective: F) -> Result<&Study>
+    where
+        F: Fn(&TrialParams, &mut TrialReporter) -> Result<f64> + Sync,
+    {
         let start = Instant::now();
         let timeout = self.config.timeout_secs;
         let n_trials = self.config.n_trials;
@@ -152,7 +207,28 @@ impl HyperOptX {
             let params = self.sampler.sample(&self.search_space, &history);
 
             // Evaluate objective
-            let result = match objective(&params) {
+            let mut reporter = TrialReporter {
+                trial_id,
+                pruner: &mut *pruner,
+                values: Vec::new(),
+                pruned: false,
+            };
+            let outcome = objective(&params, &mut reporter);
+            let (intermediate_values, was_pruned) = (reporter.values, reporter.pruned);
+            let result = match outcome {
+                _ if was_pruned => {
+                    trials_without_improvement += 1;
+                    let last = intermediate_values.last().map_or(f64::NAN, |v| v.1);
+                    TrialResult {
+                        trial_id,
+                        params,
+                        value: last,
+                        duration_secs: trial_start.elapsed().as_secs_f64(),
+                        pruned: true,
+                        metrics: std::collections::HashMap::new(),
+                        intermediate_values,
+                    }
+                }
                 Ok(value) => {
                     history.push((params.clone(), value));
 
@@ -163,6 +239,7 @@ impl HyperOptX {
                         duration_secs: trial_start.elapsed().as_secs_f64(),
                         pruned: false,
                         metrics: std::collections::HashMap::new(),
+                        intermediate_values,
                     };
 
                     // Check if this is an improvement
@@ -201,6 +278,7 @@ impl HyperOptX {
                         duration_secs: trial_start.elapsed().as_secs_f64(),
                         pruned: true,
                         metrics: std::collections::HashMap::new(),
+                        intermediate_values,
                     }
                 }
             };
@@ -301,5 +379,58 @@ mod tests {
 
         // Should stop early due to no improvement
         assert!(study.trials.len() < 100);
+    }
+
+    #[test]
+    fn test_pruner_stops_bad_trials() {
+        let config = OptimizationConfig::new()
+            .with_n_trials(12)
+            .with_direction(OptimizeDirection::Minimize);
+        let mut config = config;
+        config.early_stopping_patience = None;
+        config.verbose = false;
+        let space = SearchSpace::new().float("x", 0.0, 10.0);
+        let mut optimizer = HyperOptX::new(config, space);
+        let pruner = PrunerConfig::Median { n_startup_trials: 3, n_warmup_steps: 0 };
+        let study = optimizer
+            .optimize_with_pruner(pruner, |p, rep| {
+                let x = p.get("x").and_then(|v| v.as_float()).unwrap_or(0.0);
+                let mut last = 0.0;
+                for step in 0..4 {
+                    last = x + step as f64 * 0.01;
+                    if rep.report(step, last) {
+                        break;
+                    }
+                }
+                Ok(last)
+            })
+            .unwrap();
+        assert_eq!(study.trials.len(), 12);
+        let pruned = study.trials.iter().filter(|t| t.pruned).count();
+        assert!(pruned > 0, "median pruner should prune some trials");
+        // Pruned trials stop at their first report; completed ones report all 4 steps.
+        for t in &study.trials {
+            assert_eq!(t.intermediate_values.len(), if t.pruned { 1 } else { 4 });
+        }
+        assert!(!study.best_trial().unwrap().pruned);
+    }
+
+    #[test]
+    fn test_pruning_disabled_runs_all_steps() {
+        let mut config = OptimizationConfig::new().with_n_trials(8).with_direction(OptimizeDirection::Minimize);
+        config.pruning = false;
+        config.early_stopping_patience = None;
+        config.verbose = false;
+        let mut optimizer = HyperOptX::new(config, SearchSpace::new().float("x", 0.0, 1.0));
+        let study = optimizer
+            .optimize_with_pruner(PrunerConfig::default(), |p, rep| {
+                let x = p.get("x").and_then(|v| v.as_float()).unwrap_or(0.0);
+                for step in 0..3 {
+                    rep.report(step, x);
+                }
+                Ok(x)
+            })
+            .unwrap();
+        assert!(study.trials.iter().all(|t| !t.pruned && t.intermediate_values.len() == 3));
     }
 }

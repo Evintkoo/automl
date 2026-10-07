@@ -19,7 +19,7 @@ pub mod gaussian_process;
 
 pub use config::{OptimizationConfig, OptimizeDirection};
 pub use search_space::{SearchSpace, Parameter, ParameterType, TrialParams, ParameterValue};
-pub use optimizer::HyperOptX;
+pub use optimizer::{HyperOptX, TrialReporter};
 pub use samplers::{Sampler, SamplerType, SamplerConfig, create_sampler};
 pub use pruners::{Pruner, PrunerConfig, MedianPruner, PercentilePruner, HyperbandPruner, NoPruner, TrialHistory, create_pruner};
 pub use asht::{ASHT, ASHTConfig, ASHTResult, TrialResult};
