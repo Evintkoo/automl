@@ -4,7 +4,7 @@ use crate::error::Result;
 use super::{
     config::{OptimizationConfig, OptimizeDirection},
     search_space::{SearchSpace, TrialParams},
-    samplers::{Sampler, create_sampler},
+    samplers::{Sampler, SamplerType, TPESampler, create_sampler},
     pruners::{create_pruner, NoPruner, Pruner, PrunerConfig},
 };
 use serde::{Deserialize, Serialize};
@@ -130,7 +130,16 @@ impl HyperOptX {
     /// Create a new optimizer
     pub fn new(config: OptimizationConfig, search_space: SearchSpace) -> Self {
         let minimize = matches!(config.direction, OptimizeDirection::Minimize);
-        let sampler = create_sampler(config.sampler.clone(), config.random_state, minimize);
+        // Honour `config.n_startup_trials` for TPE; `create_sampler` alone always
+        // uses TPESampler's hard-coded 10 startup (purely random) trials.
+        let sampler: Box<dyn Sampler> = match config.sampler {
+            SamplerType::TPE => Box::new(
+                TPESampler::new(config.random_state)
+                    .with_n_startup(config.n_startup_trials)
+                    .with_minimize(minimize),
+            ),
+            _ => create_sampler(config.sampler.clone(), config.random_state, minimize),
+        };
         let study = Study::new(config.direction.clone());
 
         Self {
@@ -432,5 +441,29 @@ mod tests {
             })
             .unwrap();
         assert!(study.trials.iter().all(|t| !t.pruned && t.intermediate_values.len() == 3));
+    }
+
+    #[test]
+    fn test_tpe_honours_n_startup_trials() {
+        let run = |n_startup: usize| {
+            let mut config = OptimizationConfig::new()
+                .with_n_trials(10)
+                .with_direction(OptimizeDirection::Maximize);
+            config.n_startup_trials = n_startup;
+            config.early_stopping_patience = None;
+            config.verbose = false;
+            let mut optimizer = HyperOptX::new(config, SearchSpace::new().int("x", 0, 1000));
+            let study = optimizer
+                .optimize(|p| Ok(p.get("x").and_then(|v| v.as_int()).unwrap_or(0) as f64))
+                .unwrap();
+            study
+                .trials
+                .iter()
+                .map(|t| t.params.get("x").and_then(|v| v.as_int()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (early, late) = (run(3), run(10));
+        assert_eq!(early[..3], late[..3], "startup trials are the same random stream");
+        assert_ne!(early[3..], late[3..], "TPE must leave startup after n_startup_trials");
     }
 }
